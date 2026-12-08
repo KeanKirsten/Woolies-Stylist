@@ -1582,7 +1582,7 @@ async function runImageQuery(dataURL, note){
     l.remove();
     const m=(err&&err.message)||'error';
     const keyMissing=/configured|API key|GEMINI|ANTHROPIC/i.test(m);
-    say.innerHTML=`I could not read that image just now (<code>${escapeHtml(m)}</code>). ${keyMissing?'The image reader still needs its Google AI key set as the GEMINI_API_KEY environment variable in Vercel.':'Check your connection and try again, or use a typed search instead.'}`;
+    say.innerHTML=`I could not read that image just now (<code>${escapeHtml(m)}</code>). ${keyMissing?'The image reader still needs its Google AI key set as the GEMINI_API_KEY environment variable in Vercel.':(/UNAVAILABLE|high demand|503|429|quota|busy/i.test(m)?'Google\'s AI is busy right now, so try the same image again in a minute, or use a typed search instead.':(/parse|usable/i.test(m)?'The AI\'s answer came back unreadable, so try the same image again, or use a typed search instead.':'Check your connection and try again, or use a typed search instead.'))}`;
     currentBlocks=[]; document.getElementById('tb-count').textContent='';
   }
   pinToTop(userEl);

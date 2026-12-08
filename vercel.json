@@ -1,0 +1,6 @@
+{
+  "functions": {
+    "api/match-vibe.js": { "maxDuration": 30 },
+    "api/colourways.js": { "maxDuration": 30 }
+  }
+}
