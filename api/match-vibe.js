@@ -34,6 +34,25 @@ async function readBody(req) {
   try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return {}; }
 }
 
+// Gemini sometimes wraps the JSON in text or runs out of tokens part way through. Try a normal
+// parse first, then the first {...} block, then rescue whatever complete threads are present.
+function parseLoose(text) {
+  try { return JSON.parse(text); } catch { /* keep going */ }
+  const a = text.indexOf("{"), b = text.lastIndexOf("}");
+  if (a >= 0 && b > a) { try { return JSON.parse(text.slice(a, b + 1)); } catch { /* keep going */ } }
+  const threads = [];
+  const re = /\{\s*"label"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"query"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}/g;
+  let m;
+  while ((m = re.exec(text))) {
+    try { threads.push({ label: JSON.parse('"' + m[1] + '"'), query: JSON.parse('"' + m[2] + '"') }); } catch { /* skip */ }
+  }
+  if (!threads.length) return null;
+  const r = /"read"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(text);
+  let read = "";
+  if (r) { try { read = JSON.parse('"' + r[1] + '"'); } catch { /* ignore */ } }
+  return { read, threads };
+}
+
 module.exports = async (req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Headers", "authorization, x-client-info, apikey, content-type");
@@ -72,30 +91,42 @@ module.exports = async (req, res) => {
     }],
     generationConfig: {
       temperature: 0.4,
-      maxOutputTokens: 800,
+      maxOutputTokens: 4000,
       responseMimeType: "application/json",
     },
   };
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${KEY}`;
-
-  let gRes;
-  try {
-    gRes = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-  } catch {
-    res.status(502).json({ error: "Could not reach the vision model" });
-    return;
-  }
-
-  if (!gRes.ok) {
+  // Gemini is sometimes overloaded (503) or rate limited (429). Retry a couple of times, and on the
+  // last try switch to the "-latest" alias in case the named model is the busy one.
+  const models = [GEMINI_MODEL, GEMINI_MODEL, "gemini-flash-latest"];
+  let gRes = null;
+  let lastDetail = "";
+  for (let i = 0; i < models.length; i++) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(models[i])}:generateContent`;
+    try {
+      gRes = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-goog-api-key": KEY },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      gRes = null;
+      lastDetail = "network error";
+      if (i < models.length - 1) { await new Promise((r) => setTimeout(r, 800)); continue; }
+      res.status(502).json({ error: "Could not reach the vision model" });
+      return;
+    }
+    if (gRes.ok) break;
     const t = await gRes.text();
-    res.status(502).json({ error: "Vision model error", detail: t.slice(0, 500) });
-    return;
+    lastDetail = t.slice(0, 500);
+    const retryable = gRes.status === 503 || gRes.status === 429 || gRes.status === 500 || gRes.status === 404;
+    if (!retryable || i === models.length - 1) {
+      res.status(502).json({ error: "Vision model error", detail: lastDetail });
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 1200 * (i + 1)));
   }
+  if (!gRes || !gRes.ok) { res.status(502).json({ error: "Vision model error", detail: lastDetail }); return; }
 
   const data = await gRes.json();
   let text = "";
@@ -118,10 +149,8 @@ module.exports = async (req, res) => {
   // Strip any accidental code fences before parsing.
   text = text.replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
 
-  let out;
-  try {
-    out = JSON.parse(text);
-  } catch {
+  const out = parseLoose(text);
+  if (!out) {
     res.status(502).json({ error: "Could not parse model output", raw: text.slice(0, 500) });
     return;
   }
